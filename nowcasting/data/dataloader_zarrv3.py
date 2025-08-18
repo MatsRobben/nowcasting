@@ -6,8 +6,10 @@ from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 import lightning as L
 
 from omegaconf import OmegaConf
+from omegaconf import ListConfig
 
 from typing import Optional
+import collections
 import warnings
 
 # Import custom transformation and sample generation utilities
@@ -15,24 +17,7 @@ from nowcasting.data.utils.transforms import set_transforms
 from nowcasting.data.utils.generate_samples import get_sample_dfs
 
 def scale_slice(slc: slice, factor: int) -> slice:
-    """
-    Scales the start, stop, and step attributes of a slice object by a given factor.
-
-    This utility function is used to adjust spatial or temporal slices when
-    accessing data from Zarr groups that might have different resolutions
-    (e.g., downscaled images or different temporal intervals).
-
-    Parameters:
-        slc : slice
-            The input slice object (e.g., `slice(0, 100, 2)`).
-        factor : int
-            The scaling factor. Start, stop, and step values will be divided by this factor.
-
-    Returns:
-        slice
-            A new slice object with its attributes scaled. If any attribute is `None`,
-            it remains `None`.
-    """
+    """Scale slice indices by dividing by factor."""
     return slice(
         slc.start // factor if slc.start is not None else None,
         slc.stop // factor if slc.stop is not None else None,
@@ -90,11 +75,12 @@ class NowcastingDataset(Dataset):
         df: pd.DataFrame,
         root: zarr.Group,
         info: dict,
-        size: tuple[int, int] = (8, 8),
+        size: tuple[int, int] | list[tuple[int, int]] = (8, 8),
         block_size: int = 32,
         context_len: int = 4,
         forecast_len: int = 18,
-        include_timestamps: bool = False
+        include_timestamps: bool = False,
+        use_crop: bool | collections.abc.Sequence = True
     ):
         self.df = df
         self.root = root
@@ -104,283 +90,384 @@ class NowcastingDataset(Dataset):
         self.context_len = context_len
         self.forecast_len = forecast_len
         self.include_timestamps = include_timestamps
+        self.use_crop = use_crop
 
-        # Determine output format based on in_vars structure
+        # Analyze input/output structure
+        self._setup_variables()
+        self._validate_crop_parameter()
+        self._validate_size() 
+        
+        # Load static lat/lon data if needed
+        self._load_static_data()
+
+    def _validate_size(self):
+        """Validate the size parameter and prepare it for nested use."""
         in_vars = self.info.get('in_vars', [])
-        self.nested_output = len(in_vars) > 0 and isinstance(in_vars[0], (list, tuple))
+        num_input_groups = len(in_vars)
 
-        # Identify the main variable (usually the radar data) to infer overall
-        # dataset properties like spatial shape for AWS cropping.
-        self.main_var = in_vars[0][0] if self.nested_output else (in_vars[0] if in_vars else None)
-        self.main_var_shape = self.root[self.main_var].shape if self.main_var else None
-
-        # Load static latitude and longitude data if requested.
-        if self.info.get('latlon', False):
-            main_group = self.main_var.split('/')[0] if self.main_var else None
-            if main_group:
-                self.lat = self.root[main_group]['lat'][:].astype(np.float32)
-                self.lon = self.root[main_group]['lon'][:].astype(np.float32)
+        # Check if the size is already in a nested format
+        is_size_nested = isinstance(self.size, collections.abc.Sequence) and any(isinstance(x, collections.abc.Sequence) for x in self.size)
+        
+        if is_size_nested:
+            # Validate length for pre-nested size
+            if len(self.size) != num_input_groups:
+                raise ValueError(
+                    f"Length of `size` list ({len(self.size)}) must match the number of "
+                    f"input groups ({num_input_groups})."
+                )
+        else:
+            # If size is not nested, make it nested.
+            # Handle cases with no input groups as a single group.
+            if num_input_groups == 0:
+                self.size = [self.size]
             else:
-                warnings.warn("latlon requested but no main variable available")
+                self.size = [self.size] * num_input_groups
+
+    def _validate_crop_parameter(self):
+        """Validate use_crop parameter against nested group structure."""
+        if not self.nested_input and self.use_crop:
+            warnings.warn("use_crop is only supported for nested input structures. Ignoring.")
+            self.use_crop = [True]
+            return
+            
+        if isinstance(self.use_crop, collections.abc.Sequence):
+            if len(self.use_crop) != len(self.info['in_vars']):
+                raise ValueError(
+                    "Length of use_crop list must match number of nested input groups. "
+                    f"Expected {len(self.info['in_vars'])}, got {len(self.use_crop)}"
+                )
+        elif self.use_crop and self.nested_input:
+            # If single boolean True, apply to all groups
+            self.use_crop = [True] * len(self.info['in_vars'])
+
+    def _setup_variables(self):
+        """Analyze variable structure and identify optimization opportunities."""
+        in_vars = self.info.get('in_vars', [])
+        out_vars = self.info.get('out_vars', [])
+        
+        # Determine if inputs are nested (multi-modal)
+        self.nested_input = len(in_vars) > 0 and isinstance(in_vars[0], (list, ListConfig))
+        # Get main variable for metadata
+        self.main_var = in_vars[0][0] if self.nested_input else (in_vars[0] if in_vars else None)
+        self.main_var_shape = self.root[self.main_var].shape if self.main_var else None
+        
+        # Create a map of each input variable to its group index
+        self.in_var_to_group = {}
+        if self.nested_input:
+            for i, group in enumerate(in_vars):
+                for var in group:
+                    self.in_var_to_group[var] = i
+        else:
+            # For non-nested inputs, each variable is in group 0
+            for var in in_vars:
+                self.in_var_to_group[var] = 0
+
+
+        # Find variables that appear in both input and output (optimization target)
+        flat_in_vars = []
+        if self.nested_input:
+            for group in in_vars:
+                flat_in_vars.extend(group)
+        else:
+            flat_in_vars = in_vars.copy()
+        
+        self.overlapping_vars = set(flat_in_vars) & set(out_vars)
+
+    def _load_static_data(self):
+        """Load static latitude/longitude data if requested."""
+        if not self.info.get('latlon', False):
+            return
+            
+        main_group = self.main_var.split('/')[0] if self.main_var else None
+        if main_group and main_group in self.root:
+            self.lat = self.root[main_group]['lat'][:].astype(np.float32)
+            self.lon = self.root[main_group]['lon'][:].astype(np.float32)
+        else:
+            warnings.warn("latlon requested but no main variable available")
 
     def __len__(self):
         return len(self.df)
     
-    def _load_data(self, var: str, time_start: int, time_end: int, img_slice: tuple[slice, slice]) -> np.ndarray:
-        """
-        Loads and processes data for a single variable within a specified time and spatial range.
-
-        This internal helper handles variable-specific loading logic, including:
-        - Adjusting temporal and spatial slicing based on Zarr group attributes
-          (`interval_minutes`, `downscale_factor`).
-        - Special handling for 'aws' data (loading values and locations).
-        - Applying configured transformations.
-        - Handling temporal downsampling by ensuring correct indexing for the output.
-
-        Parameters:
-            var : str
-                The Zarr path to the variable (e.g., "radar/rtcor").
-            time_start : int
-                The starting time index (in 5-minute global steps) for the data segment.
-            time_end : int
-                The ending time index (exclusive, in 5-minute global steps) for the data segment.
-            img_slice : tuple[slice, slice]
-                A tuple of two slice objects `(slice(h0, h1), slice(w0, w1))` defining
-                the spatial region to load from the main variable's grid.
-
-        Returns:
-            Union[np.ndarray, tuple[np.ndarray, np.ndarray]]
-                The loaded and transformed data. For 'aws' data before interpolation,
-                it returns a tuple `(values, locations)`. Otherwise, it returns
-                a NumPy array.
-        """
-        # Extract the top-level Zarr group name (e.g., 'radar', 'harmonie')
-        group = var.split('/')[0]
-
-        # Get the temporal interval of the current group's data relative to the 5-minute global interval.
-        t_scale = self.root[group].attrs['interval_minutes'] // 5
-
-        # Determine spatial slicing based on the group type and its downscale factor.
-        if group == 'aws':
-            # AWS data is typically sparse station data, not a grid, so spatial slicing is not applied directly.
-            scaled_img_slice = (slice(None),) # Load all stations
-        else:
-            # For gridded data, scale the image slice according to the group's downscale factor.
-            img_scale = self.root[group].attrs['downscale_factor']
-            scaled_img_slice = tuple(scale_slice(s, img_scale) for s in img_slice)
-
-        # Handle temporal indexing, especially for 'harmonie' (forecast model data).
-        # Harmonie data might have a forecast range (e.g., forecasts starting at certain lead times).
-        if group == 'harmonie':
-            forecast_start = self.root[group].attrs['forecast_range'][0] # The first few forecasts are left out, as they contain model spin-up
-            # Adjust time indices based on forecast start and group's temporal scale.
-            t0_temp = time_start - forecast_start * 12 # 12 steps per hour for 5min interval
-            t1_temp = time_end - forecast_start * 12
-            forecast_idx = t0_temp // t_scale
-            time_range = (np.arange(t0_temp, t1_temp) - (forecast_idx * t_scale)) // 12
-            forecast_idx = max(forecast_idx, 0)
-            time_slice = (forecast_idx, slice(time_range[0], time_range[-1] + 1))
-        else:
-            # For other groups, simply scale the global time indices to the group's temporal resolution.
-            time_range = np.arange(time_start, time_end) // t_scale
-            time_slice = (slice(time_range[0], time_range[-1] + 1),)
+    def _create_spatial_slices(self, h_idx: int, w_idx: int) -> list[tuple[slice, slice]]:
+        """Create spatial slice(s) based on the size and crop configuration."""
         
-        # Load data
-        data_slice = time_slice + scaled_img_slice
-        frame = self.root[var][data_slice].astype(np.float32)
+        spatial_slices = []
+        for size, crop_flag in zip(self.size, self.use_crop):
+            if crop_flag:
+                # Use the randomized indices from the DataFrame
+                h0 = h_idx * self.block_size
+                w0 = w_idx * self.block_size
+                h1 = h0 + size[0] * self.block_size
+                w1 = w0 + size[1] * self.block_size
+            else:
+                # Use a fixed index of 0 to get a non-randomized, full-image crop
+                h0 = 0
+                w0 = 0
+                # Use the full size of the group
+                h1 = size[0] * self.block_size
+                w1 = size[1] * self.block_size
+            
+            spatial_slices.append((slice(h0, h1), slice(w0, w1)))
 
-        # If the data is from 'aws', also load its corresponding location data.
+        return spatial_slices
+
+    def _get_temporal_slice(self, var: str, time_start: int, time_end: int) -> tuple:
+        """Get appropriate temporal slice for a variable based on its group properties."""
+        group = var.split('/')[0]
+        t_scale = self.root[group].attrs['interval_minutes'] // 5
+        
+        # Handle special case for Harmonie forecast data
+        if group == 'harmonie':
+            forecast_start = self.root[group].attrs['forecast_range'][0]
+            t0_adj = time_start - forecast_start * 12
+            t1_adj = time_end - forecast_start * 12
+            forecast_idx = max(t0_adj // t_scale, 0)
+
+            if self.info.get('harmonie_forecasts', False):
+                length = time_end - time_start
+                start = (t0_adj - (forecast_idx * t_scale)) // 12
+                time_range = np.arange(start, start+length)
+            else:
+                time_range = (np.arange(t0_adj, t1_adj) - (forecast_idx * t_scale)) // 12
+
+            return (forecast_idx, slice(time_range[0], time_range[-1] + 1)), time_range
+        else:
+            time_range = np.arange(time_start, time_end) // t_scale
+            return (slice(time_range[0], time_range[-1] + 1),), time_range
+
+    def _get_spatial_slice(self, var: str, spatial_slice: tuple[slice, slice]) -> tuple:
+        """Get appropriate spatial slice for a variable based on its group properties."""
+        group = var.split('/')[0]
+        
+        if group == 'aws':
+            return (slice(None),)  # AWS data loads all stations
+        else:
+            img_scale = self.root[group].attrs['downscale_factor']
+            return tuple(scale_slice(s, img_scale) for s in spatial_slice)
+        
+    def _load_variable_data(self, var: str, time_start: int, time_end: int, 
+                          spatial_slice: tuple[slice, slice]) -> np.ndarray:
+        """Load data for a single variable with all preprocessing applied."""
+        group = var.split('/')[0]
+        
+        # Get temporal and spatial slices
+        time_slice, time_range = self._get_temporal_slice(var, time_start, time_end)
+        scaled_spatial_slice = self._get_spatial_slice(var, spatial_slice)
+        
+        # Handle channel dimension for Harmonie data (Temp fix)
+        has_channel = group == "harmonie" and len(self.root[var].shape) == 5
+        if has_channel:
+            data_slice = time_slice + (slice(0, 1),) + scaled_spatial_slice
+        else:
+            data_slice = time_slice + scaled_spatial_slice
+
+        # Load raw data
+        data = self.root[var][data_slice].astype(np.float32)
+        
+        if has_channel:
+            data = np.squeeze(data, axis=1)
+
+        # Handle AWS data (load locations too)
         if group == 'aws':
             locs = self.root[var + '_loc'][:]
-            frame = (frame, locs)
+            data = (data, locs)
 
-        # Apply transformations. Transformations can be defined for the entire group
-        # or for a specific variable. Group transforms take precedence.
+        # Apply transformations
         for transform_key in [group, var]:
             if transform_key in self.info.get('transforms', {}):
-                frame = self.info['transforms'][transform_key](frame)
+                data = self.info['transforms'][transform_key](data)
 
-        # Special handling for AWS data after transformation: if it has been
-        # interpolated into an image, crop it to match the main variable's spatial shape.
-        if group == 'aws' and frame.shape[-2:] == self.main_var_shape[-2:]:
-            # Crop the aws image in case other images are also cropped
-            data_slice = (slice(None),) + img_slice
-            frame = frame[data_slice]
+        # Post-transformation AWS handling
+        if group == 'aws' and hasattr(data, 'shape') and data.shape[-2:] == self.main_var_shape[-2:]:
+            crop_slice = (slice(None),) + spatial_slice
+            data = data[crop_slice]
 
-        # Handle temporal downsampling/upsampling:
-        # If the group's temporal resolution is different from the 5-minute global step,
-        # `time_range` might have duplicate indices. `np.unique(..., return_inverse=True)`
-        # ensures that data is correctly indexed to match the `context_len` or `forecast_len`.
+        # Handle temporal resampling
         _, inverse_indices = np.unique(time_range, return_inverse=True)
-        return frame[inverse_indices]
+
+        harmonie_timestamps = None
+        if group == 'harmonie':
+            harmonie_timestamps = time_range
+
+        return data[inverse_indices], harmonie_timestamps
     
-    def _load_group_data(self, group_vars: list[str], time_start: int, time_end: int, spatial_slice: tuple[slice, slice]) -> np.ndarray:
-        """
-        Loads and stacks all variables within a logical group along the channel dimension.
-
-        This is used when `in_vars` is a nested list, allowing multiple variables
-        (e.g., different satellite bands) to be treated as a single input group
-        to a model branch.
-
-        Parameters:
-            group_vars : list[str]
-                A list of Zarr paths to variables belonging to the same logical group.
-            time_start : int
-                The starting time index (global 5-minute step).
-            time_end : int
-                The ending time index (exclusive, global 5-minute step).
-            spatial_slice : tuple[slice, slice]
-                The spatial slice to apply to all variables in the group.
-
-        Returns:
-            np.ndarray
-                A NumPy array with all variables in the group concatenated along
-                a new channel dimension (shape: C, T, H, W).
-        """
-        group_data_list = []
-        for var in group_vars:
-            data = self._load_data(var, time_start, time_end, spatial_slice)
-            # Ensure the loaded data has a channel dimension (C, T, H, W).
-            # If it's (T, H, W), add a new dimension at axis 0.
-            if data.ndim == 3:
-                data = np.expand_dims(data, axis=0) # -> (1, T, H, W)
-            group_data_list.append(data)
-        # Concatenate all variables in the group along the channel dimension.
-        return np.concatenate(group_data_list, axis=0) # Resulting shape: (C_total, T, H, W)
+    def _ensure_channel_dim(self, data: np.ndarray) -> np.ndarray:
+        """Ensure data has channel dimension: (T,H,W) -> (1,T,H,W)."""
+        return np.expand_dims(data, axis=0) if data.ndim == 3 else data
+    
+    def _split_temporal_data(self, data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Split full temporal data into context and forecast portions."""
+        context_data = data[:, :self.context_len, :, :]
+        forecast_data = data[:, self.context_len:self.context_len+self.forecast_len, :, :]
+        return context_data, forecast_data
     
     def _create_latlon_data(self, spatial_slice: tuple[slice, slice], time_len: int) -> np.ndarray:
-        """
-        Creates a NumPy array containing latitude and longitude maps for the given
-        spatial slice, broadcast across the time dimension.
+        """Create lat/lon data for the spatial slice and time length."""
+        if not hasattr(self, 'lat') or self.lat is None:
+            warnings.warn("Latitude/Longitude data not available")
+            return np.empty((2, time_len, 0, 0), dtype=np.float32)
 
-        This static geographical information can be useful as additional input
-        channels for a model.
-
-        Parameters:
-            spatial_slice : tuple[slice, slice]
-                The spatial slice to extract from the global latitude and longitude maps.
-            time_len : int
-                The desired length of the time dimension (e.g., `context_len` or `forecast_len`).
-
-        Returns:
-            np.ndarray
-                A NumPy array of shape `(2, T, H, W)` where the first channel is
-                latitude and the second is longitude, for the specified time length
-                and spatial region.
-        """
-        if self.lat is None or self.lon is None:
-            # Return an empty array or handle error if lat/lon data wasn't loaded
-            warnings.warn("Latitude/Longitude data not available for creation.")
-            return np.empty((2, time_len, 0, 0), dtype=np.float32) # Return empty array with correct dimensions
-
-        # Crop the global lat/lon maps to the current sample's spatial extent.
-        lat_cropped = self.lat[spatial_slice] # (H, W)
-        lon_cropped = self.lon[spatial_slice] # (H, W)
+        lat_crop = self.lat[spatial_slice]
+        lon_crop = self.lon[spatial_slice]
         
-        # Broadcast the 2D lat/lon maps to match the (T, H, W) shape.
-        lat_broadcast = np.broadcast_to(lat_cropped, (time_len, *lat_cropped.shape))
-        lon_broadcast = np.broadcast_to(lon_cropped, (time_len, *lon_cropped.shape))
-        
-        # Stack them along a new channel dimension to get (2, T, H, W).
+        lat_broadcast = np.broadcast_to(lat_crop, (time_len, *lat_crop.shape))
+        lon_broadcast = np.broadcast_to(lon_crop, (time_len, *lon_crop.shape))
+
         return np.stack([lat_broadcast, lon_broadcast], axis=0)
-
-    def __getitem__(self, idx: int):
-        """
-        Retrieves a single data sample (context and/or future) from the dataset.
-
-        This method is called by PyTorch's DataLoader to fetch individual samples.
-        It orchestrates the loading of data based on the sample's indices,
-        applies transformations, and formats the output according to the
-        `in_vars` and `out_vars` configurations.
-
-        Parameters:
-            idx : int
-                The integer index of the sample to retrieve from the `self.df`.
-
-        Returns:
-            Union[Any, tuple[Any, Any]]
-                The data sample.
-                - If both `in_vars` and `out_vars` are defined, returns `(context, future)`.
-                - If only `in_vars` is defined, returns `context`.
-                - If only `out_vars` is defined, returns `future`.
-                The `context` can be a single `np.ndarray` or a `list` of `np.ndarray`
-                (or `list` of `[np.ndarray, np.ndarray]` if `include_timestamps` is True),
-                depending on `self.nested_output`. `future` is always a single `np.ndarray`.
-
-        Raises:
-            ValueError: If both context and future data are empty (no `in_vars` or `out_vars` defined).
-        """
-
-        # Extract sample coordinates
-        t0, h0, w0 = self.df.loc[idx, ['t_idx', 'h_idx', 'w_idx']].astype(int)
-
-        # Calculate temporal ranges
-        t1 = t0 + self.context_len
-        t2 = t1 + self.forecast_len
-
-        # Calculate spatial slice
-        h0 = h0 * self.block_size
-        w0 = w0 * self.block_size
-        h1 = h0 + self.size[0]*self.block_size
-        w1 = w0 + self.size[1]*self.block_size
-        spatial_slice = (slice(h0,h1), slice(w0, w1))
+    
+    def _load_context_data(self, t0: int, t1: int, spatial_slices: list[tuple],
+                           full_data_cache: dict, crop_data, harmonie_timestamps) -> any:
+        """Load and format context (input) data."""
+        in_vars = self.info.get('in_vars', [])
+        if not in_vars:
+            return None
 
         # Generate timestamps if needed
+        context_timesteps = None
         if self.include_timestamps:
-            # Timestamps range from -(context_len - 1) to 0 (inclusive).
-            context_timesteps = np.arange(-self.context_len + 1, 1, dtype=np.float32)
-
-        context = None
-        in_vars = self.info.get('in_vars', [])
-        if in_vars:
-            if self.nested_output:
-                # Nested list format
-                context = []
-                for group in in_vars:
-                    group_data = self._load_group_data(group, t0, t1, spatial_slice)
-                    
-                    # Create group element [data, (optional) timestamps]
-                    element = [group_data]
-                    if self.include_timestamps:
-                        element.append(context_timesteps.copy())
-                    context.append(element)
-                
-                # Add lat/lon as separate group
-                if self.info.get('latlon', False) and hasattr(self, 'lat'):
-                    latlon_data = self._create_latlon_data(spatial_slice, self.context_len)
-                    element = [latlon_data]
-                    if self.include_timestamps:
-                        element.append(context_timesteps.copy())
-                    context.append(element)
+            if harmonie_timestamps is not None:
+                context_timesteps = harmonie_timestamps.astype(np.float32)
             else:
-                # Traditional stacked format
-                context_data = []
-                for var in in_vars:
-                    data = self._load_data(var, t0, t1, spatial_slice)
-                    if data.ndim == 3:  # Add channel dim if missing
-                        data = np.expand_dims(data, axis=0)
-                    context_data.append(data)
-                
-                context = np.concatenate(context_data, axis=0)
-                
-                # Add lat/lon if requested
-                if self.info.get('latlon', False) and hasattr(self, 'lat'):
-                    latlon_data = self._create_latlon_data(spatial_slice, self.context_len)
-                    context = np.concatenate([context, latlon_data], axis=0)
+                context_timesteps = np.arange(-self.context_len + 1, 1, dtype=np.float32)
 
-        # Load future data (always stacked)
-        future = None
+        if self.nested_input:
+            return self._load_nested_context(in_vars, t0, t1, spatial_slices,
+                                            full_data_cache, context_timesteps, crop_data)
+        else:
+            return self._load_flat_context(in_vars, t0, t1, spatial_slices[0], 
+                                         full_data_cache)
+        
+    def _load_nested_context(self, in_vars: list, t0: int, t1: int, spatial_slices: tuple,
+                           full_data_cache: dict, context_timesteps: np.ndarray,
+                           crop_data: np.ndarray) -> list:
+        """Load context data in nested format (multi-modal)."""
+        context = []
+        
+        # Process each variable group
+        for i, group in enumerate(in_vars):
+            spatial_slice = spatial_slices[i]
+
+            group_data_list = []
+            for var in group:
+                if var in full_data_cache:
+                    # Use cached full-range data
+                    full_data = self._ensure_channel_dim(full_data_cache[var])
+                    context_part, _ = self._split_temporal_data(full_data)
+                    group_data_list.append(context_part)
+                else:
+                    # Load context portion only
+                    data, timestamps = self._load_variable_data(var, t0, t1, spatial_slice)
+                    if 'harmonie' in var:
+                        context_timesteps = timestamps.astype(np.float32)
+                    data = self._ensure_channel_dim(data)
+                    group_data_list.append(data)
+            
+            # Concatenate group variables and create element
+            group_data = np.concatenate(group_data_list, axis=0)
+            element = [group_data]
+
+            # Add timestamps if requested
+            if self.include_timestamps:
+                element.append(context_timesteps.copy())
+            
+            # Add crop info if requested for this group
+            if isinstance(self.use_crop, collections.abc.Sequence) and not self.use_crop[i]:
+                element.append(crop_data.copy())
+
+            context.append(element)
+        
+        # Add lat/lon as separate group if requested
+        if self.info.get('latlon', False) and hasattr(self, 'lat'):
+            latlon_data = self._create_latlon_data(spatial_slice, self.context_len)
+            element = [latlon_data]
+            if self.include_timestamps:
+                element.append(context_timesteps.copy())
+            context.append(element)
+        
+        return context
+    
+    def _load_flat_context(self, in_vars: list, t0: int, t1: int, spatial_slice: tuple,
+                         full_data_cache: dict) -> np.ndarray:
+        """Load context data in flat format (single concatenated tensor)."""
+        context_data_list = []
+        
+        for var in in_vars:
+            if var in full_data_cache:
+                # Use cached full-range data
+                full_data = self._ensure_channel_dim(full_data_cache[var])
+                context_part, _ = self._split_temporal_data(full_data)
+                context_data_list.append(context_part)
+            else:
+                # Load context portion only
+                data, _ = self._load_variable_data(var, t0, t1, spatial_slice)
+                data = self._ensure_channel_dim(data)
+                context_data_list.append(data)
+        
+        context = np.concatenate(context_data_list, axis=0)
+        
+        # Add lat/lon if requested
+        if self.info.get('latlon', False) and hasattr(self, 'lat'):
+            latlon_data = self._create_latlon_data(spatial_slice, self.context_len)
+            context = np.concatenate([context, latlon_data], axis=0)
+        
+        return context
+    
+    def _load_future_data(self, t1: int, t2: int, spatial_slice: tuple, 
+                         full_data_cache: dict) -> np.ndarray:
+        """Load and format future (target) data."""
         out_vars = self.info.get('out_vars', [])
-        if out_vars:
-            future_data = []
-            for var in out_vars:
-                data = self._load_data(var, t1, t2, spatial_slice)
-                if data.ndim == 3:  # Add channel dim if missing
-                    data = np.expand_dims(data, axis=0)
-                future_data.append(data)
-            future = np.concatenate(future_data, axis=0)
+        if not out_vars:
+            return None
 
-        # Return based on available data
+        future_data_list = []
+        for var in out_vars:
+            if var in full_data_cache:
+                # Use cached full-range data
+                full_data = self._ensure_channel_dim(full_data_cache[var])
+                _, forecast_part = self._split_temporal_data(full_data)
+                future_data_list.append(forecast_part)
+            else:
+                # Load forecast portion only
+                data, _ = self._load_variable_data(var, t1, t2, spatial_slice)
+                data = self._ensure_channel_dim(data)
+                future_data_list.append(data)
+        
+        return np.concatenate(future_data_list, axis=0)
+    
+    def __getitem__(self, idx: int):
+        """
+        Retrieve a single optimized data sample.
+        
+        Main optimization: Load overlapping variables once with full temporal range,
+        then split into context/forecast portions as needed.
+        """
+        # Extract sample coordinates
+        t_idx, h_idx, w_idx = self.df.loc[idx, ['t_idx', 'h_idx', 'w_idx']].astype(int)
+
+        # Calculate time ranges and spatial slice
+        t0 = t_idx
+        t1 = t0 + self.context_len
+        t2 = t1 + self.forecast_len
+        
+        spatial_slices = self._create_spatial_slices(h_idx, w_idx)
+
+        # Prepare crop data
+        crop_data = np.array([h_idx, w_idx, self.size[0][0], self.size[0][1]], dtype=np.float32)
+
+        # Load overlapping variables once with full temporal range
+        full_data_cache = {}
+        harmonie_timestamps = None
+        for var in self.overlapping_vars:
+            group_idx = self.in_var_to_group[var]
+            full_data_cache[var], timestamps = self._load_variable_data(var, t0, t2, spatial_slices[group_idx])
+            if 'harmonie' in var:
+                harmonie_timestamps = timestamps
+
+        # Load context and future data using optimized strategy
+        context = self._load_context_data(t0, t1, spatial_slices, full_data_cache, crop_data, harmonie_timestamps)
+        future = self._load_future_data(t1, t2, spatial_slices[0], full_data_cache)
+
+        # Return appropriate format
         if context is not None and future is not None:
             return context, future
         elif context is not None:
@@ -477,8 +564,9 @@ class NowcastingDataModule(L.LightningDataModule):
         context_len: int = 4,
         forecast_len: int = 18,
         include_timestamps: bool = False,
-        img_size: tuple[int, int] = (8, 8),
-        stride: tuple[int, int, int] = (1, 1, 1),
+        use_crop: bool | collections.abc.Sequence = True,
+        img_size: collections.abc.Sequence[int, int] | collections.abc.Sequence[tuple[int, int]] = (8, 8),
+        stride: collections.abc.Sequence[int, int, int] = (1, 1, 1),
         batch_size: int = 16,
         num_workers: int = 8,
     ):
@@ -490,6 +578,7 @@ class NowcastingDataModule(L.LightningDataModule):
         self.context_len = context_len
         self.forecast_len = forecast_len
         self.include_timestamps = include_timestamps
+        self.use_crop = use_crop
         self.img_size = img_size
         self.stride = stride
         self.batch_size = batch_size
@@ -544,11 +633,16 @@ class NowcastingDataModule(L.LightningDataModule):
         # Get temporal metadata from the main Zarr group
         start_time = root[main_group].attrs['start_time']
         end_time = root[main_group].attrs['end_time']
-        min_interval = root[main_group].attrs['interval_minutes']
+        min_interval = 5 #root[main_group].attrs['interval_minutes']
         timestamps = pd.date_range(start_time, end_time, freq=f"{min_interval}min")
 
         # Define the full kernel size for sample generation: (temporal_length, height, width).
-        kernel = (self.context_len+self.forecast_len, ) + self.img_size
+        if isinstance(self.img_size[0], collections.abc.Sequence):
+            # img_size is nested, use the first element
+            kernel = (self.context_len + self.forecast_len,) + tuple(self.img_size[0])
+        else:
+            # img_size is a simple tuple/list, use it directly
+            kernel = (self.context_len + self.forecast_len,) + self.img_size
 
         # Load the array used for sample weighting (e.g., max intensity grid).
         sample_array_path = self.var_info.get('sample_var')
@@ -599,7 +693,8 @@ class NowcastingDataModule(L.LightningDataModule):
                 size=self.img_size,
                 context_len=self.context_len,
                 forecast_len=self.forecast_len,
-                include_timestamps=self.include_timestamps
+                include_timestamps=self.include_timestamps,
+                use_crop=self.use_crop
             )
             # Create a weighted sampler only for the training dataset if 'bins' are configured.
             if name == 'train' and 'bins' in self.sample_info:
@@ -771,35 +866,99 @@ if __name__ == "__main__":
 
     # --- Configuration Parameters ---
     # Define the path to your Zarr dataset. Replace with your actual path.
-    path = '/vol/knmimo-nobackup/users/mrobben/nowcasting/data/dataset_regrid.zarr'
+    path = '/vol/knmimo-nobackup/users/mrobben/nowcasting/data/dataset.zarr'
 
     # var_info: Defines which variables to load, their transformations, and how inputs are structured.
+    # var_info = {
+    #     "sample_var": "radar/max_intensity_grid", # Variable used to generate sample weights
+    #     "in_vars": [
+    #         # Example of nested 'in_vars': Each sub-list will be treated as a separate input group.
+    #         # This is useful for multi-modal models that expect different data types as separate inputs.
+    #         # ["radar/rtcor"], 
+    #         "harmonie/PRES_GDS0_GPML", # Presure
+    #         "harmonie/TMP_GDS0_HTGL", # Temperature
+    #         "harmonie/DPT_GDS0_HTGL", # Dew point Temperature
+    #         "harmonie/U_GRD_GDS0_HTGL", # U component of wind
+    #         "harmonie/V_GRD_GDS0_HTGL", # V component of wind
+    #         "harmonie/R_H_GDS0_HTGL", # Relative Humitaty
+    #         "harmonie/A_PCP_GDS0_HTGL_acc", # Total Precipitaiton 
+    #         "harmonie/T_CDC_GDS0_HTGL", # Total cloud cover
+    #         "harmonie/KNMI_var_201_entatm", # Graupel (Entire atmosphere)
+    #         # Uncomment and adjust paths to include other satellite or harmonie data:
+    #         # ["sat_l1p5/WV_062", "sat_l1p5/IR_108"],
+    #         # ["harmonie/PRES_GDS0_GPML", "harmonie/DPT_GDS0_HTGL", "harmonie/R_H_GDS0_HTGL",
+    #         #  "harmonie/A_PCP_GDS0_HTGL_acc", "harmonie/T_CDC_GDS0_HTGL", "harmonie/KNMI_var_201_entatm"],
+    #         # If you prefer a single concatenated input tensor for all inputs, use a flat list:
+    #         # "in_vars": ["radar/rtcor", "sat_l1p5/WV_062", "harmonie/PRES_GDS0_GPML"],
+    #     ],
+    #     # "out_vars": [
+    #     #     "radar/rtcor" # Target variable(s) for the model to predict
+    #     # ],
+    #     # latlon: Set to True to include static latitude and longitude maps as additional input channels.
+    #     "latlon": False, 
+    #     "harmonie_forecasts": True,
+    #     "transforms": {
+    #         # Define transformations to apply to specific Zarr groups or variables.
+    #         # These refer to functions defined in `nowcasting.data.utils.transforms`.
+    #         # "radar": {
+    #         #     "default_rainrate": {"mean": 0.030197, "std": 0.539229}, # Convert radar data to dBZ and normalize
+    #         # },
+    #         # "harmonie": {"resize": {"scale": 2}},
+    #         "harmonie/PRES_GDS0_GPML": {
+    #             "normalize": {"mean": 282.99435754062006, "std": 6.236862884872817}
+    #         },
+    #         # "aws_inter/TOT_T_DRYB_10": {
+    #         #     "normalize": {"mean": 11.296092, "std": 6.215682}
+    #         # }
+    #     }
+    # }
+
     var_info = {
-        "sample_var": "radar/max_intensity_grid", # Variable used to generate sample weights
+        "sample_var": "radar/max_intensity_grid",
+        "latlon": False,
+        "harmonie_forecasts": True,
         "in_vars": [
-            # Example of nested 'in_vars': Each sub-list will be treated as a separate input group.
-            # This is useful for multi-modal models that expect different data types as separate inputs.
-            ["radar/rtcor"], 
-            # Uncomment and adjust paths to include other satellite or harmonie data:
-            # ["sat_l1p5/WV_062", "sat_l1p5/IR_108"],
-            # ["harmonie/PRES_GDS0_GPML", "harmonie/DPT_GDS0_HTGL", "harmonie/R_H_GDS0_HTGL",
-            #  "harmonie/A_PCP_GDS0_HTGL_acc", "harmonie/T_CDC_GDS0_HTGL", "harmonie/KNMI_var_201_entatm"],
-            # If you prefer a single concatenated input tensor for all inputs, use a flat list:
-            # "in_vars": ["radar/rtcor", "sat_l1p5/WV_062", "harmonie/PRES_GDS0_GPML"],
+            ["harmonie/PRES_GDS0_GPML",  # Presure
+            "harmonie/TMP_GDS0_HTGL",  # Temperature
+            "harmonie/DPT_GDS0_HTGL",  # Dew point Temperature
+            "harmonie/U_GRD_GDS0_HTGL",  # U component of wind
+            "harmonie/V_GRD_GDS0_HTGL",  # V component of wind
+            "harmonie/R_H_GDS0_HTGL",  # Relative Humitaty
+            "harmonie/A_PCP_GDS0_HTGL_acc",  # Total Precipitaiton
+            "harmonie/T_CDC_GDS0_HTGL",  # Total cloud cover
+            "harmonie/KNMI_var_201_entatm"]  # Graupel (Entire atmosphere)
         ],
-        "out_vars": [
-            "radar/rtcor" # Target variable(s) for the model to predict
-        ],
-        # latlon: Set to True to include static latitude and longitude maps as additional input channels.
-        "latlon": False, 
         "transforms": {
-            # Define transformations to apply to specific Zarr groups or variables.
-            # These refer to functions defined in `nowcasting.data.utils.transforms`.
-            "radar": {
-                "dbz_normalization": {"convert_to_dbz": True}, # Convert radar data to dBZ and normalize
+            "harmonie/PRES_GDS0_GPML": {
+                "normalize": {"mean": 101561.22319815714, "std": 1086.8065468683621}
             },
-        }
+            "harmonie/DPT_GDS0_HTGL": {
+                "normalize": {"mean": 280.02349829680645, "std": 5.57281521209835}
+            },
+            "harmonie/R_H_GDS0_HTGL": {
+                "normalize": {"mean": 0.8194103129556326, "std": 0.14297640025250816}
+            },
+            "harmonie/A_PCP_GDS0_HTGL_acc": {
+                "normalize": {"mean": 0.09991637987204555, "std": 0.45573451345607613}
+            },
+            "harmonie/T_CDC_GDS0_HTGL": {
+                "normalize": {"mean": 0.7056532355251186, "std": 0.4124938691551687}
+            },
+            "harmonie/KNMI_var_201_entatm": {
+                "normalize": {"mean": 0.01663923929552923, "std": 0.1512492953711808}
+            },
+            "harmonie/TMP_GDS0_HTGL": {
+                "normalize": {"mean": 282.99435754062006, "std": 6.236862884872817}
+            },
+            "harmonie/U_GRD_GDS0_HTGL": {
+                "normalize": {"mean": 2.067854756241567, "std": 6.07311070186992}
+            },
+            "harmonie/V_GRD_GDS0_HTGL": {
+                "normalize": {"mean": 1.2600543556072512, "std": 6.145160154787648}
+            },
+        },
     }
+
 
     # split_info: Defines how the dataset is split into train/val/test sets based on time.
     split_info = {
@@ -809,7 +968,7 @@ if __name__ == "__main__":
             "train": {} # All remaining data for the training set (acts as a default)
         },
         # apply_missing_masks: List of Zarr groups whose 'time_mask' should be used to filter out missing data.
-        'apply_missing_masks': ['radar', 'harmonie', 'sat_l2', 'sat_l1p5', 'aws'],
+        'apply_missing_masks': ['radar', 'harmonie', 'sat_l2', 'sat_l1p5', 'aws_inter'],
         # clutter_threshold: Radar clutter score threshold. Samples with clutter score > 50 are ignored.
         'clutter_threshold': 50,
     }   
@@ -818,7 +977,7 @@ if __name__ == "__main__":
     sample_info = {
         # threshold: Only include samples where the 'weight' (from 'sample_var') is above this value.
         # The value (25.0) is scaled by (255/50) in the code, so it's effectively 25.0 * (255/50) in raw units.
-        'threshold': 25.0, 
+        'threshold': 0.01, 
         'methods': {
             # Aggregation method for generating sample weights for each split.
             # 'max_pool' means the weight is the maximum value within the sample's window.
@@ -846,10 +1005,11 @@ if __name__ == "__main__":
         sample_info=sample_info,
         split_info=split_info,
         context_len=4,       # 4 time steps for input
-        forecast_len=18,     # 18 time steps for output
+        forecast_len=0,     # 18 time steps for output
         include_timestamps=True, # Include relative timestamps in context
+        # use_crop=[True],
         img_size=(8,8),      # Spatial patch size: 8 blocks x 8 blocks
-        stride=(1,1,1),      # Sample generation stride (t, h, w)
+        stride=(4,1,1),      # Sample generation stride (t, h, w)
         batch_size=8,        # Batch size for DataLoaders
         num_workers=8,       # Number of CPU workers for data loading
     )
@@ -878,12 +1038,13 @@ if __name__ == "__main__":
             print(f"{prefix}{type(x)} # not a Tensor or list/tuple")
 
     # Iterate through the first batch of the validation dataloader to inspect its structure and time loading.
-    for i, (context, future) in enumerate(data_module.val_dataloader()):
+    for i, (context) in enumerate(data_module.val_dataloader()):
         print(f"Batch {i}:")
         print("  Context (Input to Model):")
+        print(context[0][1])
         print_structure(context, indent=4) # Use 4 spaces for better readability
-        print("  Future (Target for Model):")
-        print_structure(future, indent=4)
+        # print("  Future (Target for Model):")
+        # print_structure(future, indent=4)
         if i == 0: # Only print for the first batch
             elapsed = time.time() - start
             print(f"\nTime to load first validation batch: {elapsed:.3f} seconds")

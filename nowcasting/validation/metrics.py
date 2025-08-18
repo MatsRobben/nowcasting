@@ -87,7 +87,6 @@ class Evaluator:
         # For the MSE and MAE create dictonary per leadtime to accumulate the errors
         self.cont_dicts = np.array([det_cont_fct_init() for _ in leadtimes])
         
-        
         self.fss_dicts = np.array([[[fss_init(thr = thr, scale = scale) 
                                      for scale in scales] 
                                     for thr in thresholds]

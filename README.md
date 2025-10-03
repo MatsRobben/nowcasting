@@ -18,6 +18,35 @@ This framework enables training, evaluation, and benchmarking of cutting-edge mo
 
 ---
 
+## Installation
+
+> **Python >= 3.11** is required due to dependency constraints.
+
+It is recommended to install the framework in a virtual environment (e.g. `venv` or `conda`);
+
+```bash
+# Clone the repository
+$ git clone https://github.com/WeatherGenerator/nowcasting.git
+$ cd nowcasting
+```
+
+In case you are using an AMD GPU, or a CUDA version other than 12.8, install pytorch manually, based on [the instruction on their website](https://pytorch.org/get-started/locally/).
+For example, for AMD ROCm 6.4;
+```bash
+pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm6.4
+```
+
+Next you can install this package with the following command;
+
+```bash
+# Install dependencies
+$ pip install -e .
+```
+
+This installs all required dependencies and installs the project in "editable" mode.
+
+---
+
 ## Repository Structure
 
 ```
@@ -51,25 +80,6 @@ Adapted from DeepMind’s official [DGMR implementation](https://github.com/goog
 ### PySTEPS (Traditional Baseline)
 
 Optical flow-based model using the [PySTEPS library](https://pysteps.github.io/), included for baseline comparisons with deep learning models.
-
----
-
-## Installation
-
-> **Python >= 3.11** is required due to dependency constraints.
-
-It is recommended to install the framework in a virtual environment (e.g. `venv`, `conda`, or `pyenv`).
-
-```bash
-# Clone the repository
-$ git clone https://github.com/<your-username>/nowcasting.git
-$ cd nowcasting
-
-# Install dependencies
-$ pip install -e .
-```
-
-This installs all required dependencies and installs the project in "editable" mode.
 
 ---
 

@@ -16,3 +16,5 @@ results/*
 !results/.keep
 
 notebooks/*
+
+.venv/*
